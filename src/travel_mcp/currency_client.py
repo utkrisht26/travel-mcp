@@ -12,6 +12,7 @@ import logging
 
 import httpx
 
+from . import validation
 from .models import CurrencyConversion
 
 logger = logging.getLogger(__name__)
@@ -58,8 +59,9 @@ class CurrencyClient:
             from_currency: Source ISO 4217 currency code (e.g., "USD", "EUR")
             to_currency: Target ISO 4217 currency code (e.g., "JPY", "GBP")
         """
-        from_code = from_currency.upper().strip()
-        to_code = to_currency.upper().strip()
+        validation.amount(amount)
+        from_code = validation.currency(from_currency, "from_currency")
+        to_code = validation.currency(to_currency, "to_currency")
 
         params = {
             "amount": amount,
@@ -104,7 +106,7 @@ class CurrencyClient:
         except CurrencyError:
             raise
         except Exception as e:
-            raise CurrencyError(f"Failed to convert currency: {str(e)}") from e
+            raise CurrencyError(f"Failed to convert currency ({type(e).__name__}).") from e
 
     async def list_currencies(self) -> dict[str, str]:
         """Get a list of all supported currency codes and names."""
@@ -114,4 +116,4 @@ class CurrencyClient:
             response.raise_for_status()
             return response.json()
         except Exception as e:
-            raise CurrencyError(f"Failed to list currencies: {str(e)}") from e
+            raise CurrencyError(f"Failed to list currencies ({type(e).__name__}).") from e

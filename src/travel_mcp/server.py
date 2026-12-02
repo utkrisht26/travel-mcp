@@ -35,6 +35,8 @@ import os
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 
+from . import validation
+from .validation import InputError
 from .categories import (
     ITINERARY_PRESETS,
     format_categories_for_llm,
@@ -75,6 +77,33 @@ mcp = FastMCP(
     ),
 )
 
+
+
+class _RedactSecrets(logging.Filter):
+    """Replace the API key in any log record before it is emitted."""
+
+    def __init__(self, secret: str):
+        super().__init__()
+        self._secret = secret
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if self._secret:
+            msg = record.getMessage()
+            if self._secret in msg:
+                record.msg = msg.replace(self._secret, "***")
+                record.args = None
+        return True
+
+
+# httpx logs every request URL at INFO, and OpenTripMap only accepts the key
+# as a query parameter, so request-level logging would write the key to the
+# MCP client's log files. Keep these loggers at WARNING and redact as a backstop.
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
+_redactor = _RedactSecrets(API_KEY)
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(_redactor)
+
 client = OpenTripMapClient(api_key=API_KEY)
 osrm_client = OSRMClient()
 weather_client = WeatherClient()
@@ -96,6 +125,12 @@ def _serialize_places(places: list[PlaceListItem]) -> list[dict]:
 def _error_response(message: str) -> str:
     """Create a standardized error response."""
     return json.dumps({"error": message})
+
+
+def _unexpected(e: Exception) -> str:
+    """Log an unexpected failure server-side; return only a generic message to the caller."""
+    logger.exception("Unexpected tool error")
+    return _error_response(f"Unexpected error ({type(e).__name__}). Please try again.")
 
 
 # ── Tool 1: Geocode Place ──────────────────────────────────────────
@@ -122,12 +157,17 @@ async def geocode_place(
         JSON with name, country, lat, lon, population, and timezone.
     """
     try:
+        name = validation.text(name, "name")
+        validation.country_code(country)
+        validation.lang(lang)
         result = await client.geoname(name=name, country=country, lang=lang)
         return json.dumps(result.model_dump(exclude_none=True), indent=2)
     except OpenTripMapError as e:
         return _error_response(f"Geocoding failed for '{name}': {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 2: Search Places Nearby ───────────────────────────────────
@@ -161,6 +201,12 @@ async def search_places_nearby(
         JSON array of places with xid, name, kinds, rate, distance, and coordinates.
     """
     try:
+        validation.lat_lon(lat, lon)
+        validation.radius(radius)
+        validation.kinds(kinds)
+        validation.rate(rate)
+        validation.limit(limit)
+        validation.lang(lang)
         places = await client.radius(
             lat=lat,
             lon=lon,
@@ -182,8 +228,10 @@ async def search_places_nearby(
         )
     except OpenTripMapError as e:
         return _error_response(f"Radius search failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 3: Search Places in Area ──────────────────────────────────
@@ -219,6 +267,14 @@ async def search_places_in_area(
         JSON array of places found within the bounding box.
     """
     try:
+        validation.lat_lon(lat_min, lon_min, "south-west")
+        validation.lat_lon(lat_max, lon_max, "north-east")
+        if lat_min >= lat_max or lon_min >= lon_max:
+            raise InputError("Bounding box must have lat_min < lat_max and lon_min < lon_max.")
+        validation.kinds(kinds)
+        validation.rate(rate)
+        validation.limit(limit)
+        validation.lang(lang)
         places = await client.bbox(
             lon_min=lon_min,
             lat_min=lat_min,
@@ -245,8 +301,10 @@ async def search_places_in_area(
         )
     except OpenTripMapError as e:
         return _error_response(f"Bounding box search failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 4: Autosuggest Places ─────────────────────────────────────
@@ -282,6 +340,16 @@ async def autosuggest_places(
         JSON array of matching places with names, coordinates, and categories.
     """
     try:
+        name = validation.text(name, "name")
+        if (lat is None) != (lon is None):
+            raise InputError("Provide both lat and lon, or neither.")
+        if lat is not None and lon is not None:
+            validation.lat_lon(lat, lon)
+        validation.radius(radius)
+        validation.kinds(kinds)
+        validation.rate(rate)
+        validation.limit(limit)
+        validation.lang(lang)
         places = await client.autosuggest(
             name=name,
             lat=lat,
@@ -303,8 +371,10 @@ async def autosuggest_places(
         )
     except OpenTripMapError as e:
         return _error_response(f"Autosuggest failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 5: Get Place Details ──────────────────────────────────────
@@ -328,15 +398,19 @@ async def get_place_details(
         JSON with full place details: name, address, description, images, Wikipedia extract, rating, coordinates, and categories.
     """
     try:
+        validation.xid(xid)
+        validation.lang(lang)
         detail = await client.xid(xid=xid, lang=lang)
         result = detail.model_dump(exclude_none=True)
         # Add the formatted summary for easy LLM consumption
         result["formatted_summary"] = detail.summary
         return json.dumps(result, indent=2)
     except OpenTripMapError as e:
-        return _error_response(f"Failed to get details for '{xid}': {e}")
+        return _error_response(f"Failed to get details for '{xid[:64]}': {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 6: Get Multiple Place Details ─────────────────────────────
@@ -359,10 +433,13 @@ async def get_multiple_place_details(
     Returns:
         JSON array of full place details for each successfully fetched place.
     """
-    if len(xids) > 20:
-        return _error_response("Too many IDs. Please limit to 20 or fewer.")
+    if len(xids) > validation.MAX_DETAIL_FETCH:
+        return _error_response(f"Too many IDs. Please limit to {validation.MAX_DETAIL_FETCH} or fewer.")
 
     try:
+        for x in xids:
+            validation.xid(x)
+        validation.lang(lang)
         details = await client.get_multiple_details(xids=xids, lang=lang)
         results = []
         for detail in details:
@@ -379,8 +456,10 @@ async def get_multiple_place_details(
         )
     except OpenTripMapError as e:
         return _error_response(f"Batch detail fetch failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 7: Discover Destination (Composite) ──────────────────────
@@ -412,15 +491,27 @@ async def discover_destination(
         JSON with destination coordinates plus categorized lists of top attractions.
     """
     try:
+        destination = validation.text(destination, "destination")
+        validation.radius(radius)
+        validation.rate(min_rating)
+        validation.limit(limit_per_category, validation.MAX_LIMIT_PER_CATEGORY, "limit_per_category")
+        validation.lang(lang)
+        resolved_list = resolve_kinds(categories)
+        if not resolved_list:
+            raise InputError("categories must not be empty.")
+        validation.kinds(",".join(resolved_list))
+        if len(resolved_list) > validation.MAX_KINDS_PER_DISCOVERY:
+            raise InputError(
+                f"Too many categories ({len(resolved_list)} after expanding presets); "
+                f"the maximum is {validation.MAX_KINDS_PER_DISCOVERY}."
+            )
+
         # Step 1: Geocode
         geo = await client.geoname(name=destination, lang=lang)
         if not geo.lat or not geo.lon:
             return _error_response(
                 f"Could not find coordinates for '{destination}'"
             )
-
-        # Step 2: Resolve preset names → valid API kinds
-        resolved_list = resolve_kinds(categories)
 
         # Step 3: Search each resolved kind
         categorized_results: dict[str, list[dict]] = {}
@@ -442,7 +533,7 @@ async def discover_destination(
                     categorized_results[kind] = _serialize_places(named)
                     total += len(named)
             except Exception as e:
-                logger.warning(f"Failed to search kind '{kind}': {e}")
+                logger.warning("Failed to search kind %r: %s", kind, e)
                 continue
 
         overview = DestinationOverview(
@@ -464,8 +555,10 @@ async def discover_destination(
 
     except OpenTripMapError as e:
         return _error_response(f"Destination discovery failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 8: Get Places by Category ─────────────────────────────────
@@ -501,8 +594,16 @@ async def get_places_by_category(
         JSON with a sorted list of places matching the category (highest rated and closest first).
     """
     try:
+        validation.lat_lon(lat, lon)
+        validation.radius(radius)
+        validation.rate(min_rating)
+        validation.limit(limit)
+        validation.lang(lang)
         # Resolve preset names → valid API kinds
         resolved_kinds = ",".join(resolve_kinds(category))
+        if not resolved_kinds:
+            raise InputError("category must not be empty.")
+        validation.kinds(resolved_kinds)
 
         places = await client.radius(
             lat=lat,
@@ -531,7 +632,8 @@ async def get_places_by_category(
 
         if include_details and named_places:
             # Fetch full details for the results
-            xids = [p.xid for p in named_places]
+            # Cap detail fetches the same way get_multiple_place_details does.
+            xids = [p.xid for p in named_places[: validation.MAX_DETAIL_FETCH]]
             details = await client.get_multiple_details(xids=xids, lang=lang)
             result_data["places"] = [
                 {
@@ -547,8 +649,10 @@ async def get_places_by_category(
 
     except OpenTripMapError as e:
         return _error_response(f"Category search failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 9: List Available Categories ──────────────────────────────
@@ -627,6 +731,8 @@ async def calculate_travel_time(
         )
 
     try:
+        validation.lat_lon(start_lat, start_lon, "start")
+        validation.lat_lon(end_lat, end_lon, "end")
         if profile in OSRM_PROFILES:
             # Use real road-network routing via OSRM
             result = await osrm_client.get_route(
@@ -650,10 +756,10 @@ async def calculate_travel_time(
 
     except OSRMError as e:
         return _error_response(f"Travel time calculation failed: {e}")
-    except ValueError as e:
+    except InputError as e:
         return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 11: Weather Forecast ──────────────────────────────────────
@@ -688,8 +794,10 @@ async def get_weather_forecast(
         return json.dumps(forecast.model_dump(), indent=2)
     except WeatherError as e:
         return _error_response(f"Weather forecast failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 12: Currency Conversion ───────────────────────────────────
@@ -727,8 +835,10 @@ async def convert_currency(
         return json.dumps(result.model_dump(), indent=2)
     except CurrencyError as e:
         return _error_response(f"Currency conversion failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 13: Timezone Info ─────────────────────────────────────────
@@ -756,10 +866,13 @@ async def get_timezone_info(
         JSON with timezone ID, UTC offset, and current local time.
     """
     try:
+        validation.lat_lon(lat, lon)
         info = get_timezone_for_coordinates(lat=lat, lon=lon)
         return json.dumps(info.model_dump(), indent=2)
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Timezone lookup failed: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 14: Country Info ──────────────────────────────────────────
@@ -772,7 +885,7 @@ async def get_country_info(
     """
     Get travel-essential information about a country.
 
-    Uses the REST Countries API (free, no key). Returns the country's
+    Uses bundled offline data (no API call, no key). Returns the country's
     capital, official languages, currencies, timezones, population,
     and geographic region.
 
@@ -786,12 +899,12 @@ async def get_country_info(
         JSON with country details: capital, currencies, languages, timezones, population.
     """
     try:
-        info = await fetch_country_info(country_name=country_name)
+        info = fetch_country_info(country_name=country_name)
         return json.dumps(info.model_dump(), indent=2)
     except ValueError as e:
         return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Country info lookup failed: {e}")
+        return _unexpected(e)
 
 
 # ── Resource: Category Taxonomy ─────────────────────────────────────

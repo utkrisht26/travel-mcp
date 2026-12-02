@@ -10,6 +10,7 @@ dependencies = [
     "pydantic>=2.13.3",
     "python-dotenv>=1.2.2",
     "timezonefinder>=8.2.4",
+    "tzdata>=2025.2",
 ]
 
 [project.scripts]

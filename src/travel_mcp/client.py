@@ -13,6 +13,7 @@ import logging
 
 import httpx
 
+from . import validation
 from .models import (
     GeonameResult,
     PlaceDetail,
@@ -27,6 +28,16 @@ DEFAULT_LANG = "en"
 DEFAULT_TIMEOUT = 30.0
 MAX_RETRIES = 3
 RETRY_DELAY = 1.0  # seconds
+
+# Generic, caller-safe messages for upstream HTTP errors. The upstream
+# response body is never forwarded: it is untrusted text that would go
+# straight into the model's context.
+_STATUS_MESSAGES = {
+    400: "OpenTripMap rejected the request parameters (400).",
+    401: "OpenTripMap API key is missing or invalid (401).",
+    403: "OpenTripMap API key is not allowed to access this resource (403).",
+    404: "Not found in OpenTripMap (404).",
+}
 
 
 class OpenTripMapError(Exception):
@@ -80,7 +91,7 @@ class OpenTripMapClient:
         Raises:
             OpenTripMapError: On API errors after retries
         """
-        language = lang or self.default_lang
+        language = validation.lang(lang or self.default_lang)
         path = f"/{language}/places/{endpoint}"
 
         request_params = {"apikey": self.api_key}
@@ -93,7 +104,8 @@ class OpenTripMapClient:
         last_error: Exception | None = None
         for attempt in range(MAX_RETRIES):
             try:
-                logger.debug(f"API request (attempt {attempt + 1}): {path} params={request_params}")
+                # Never log request_params: it contains the API key.
+                logger.debug("API request (attempt %d): %s", attempt + 1, path)
                 response = await client.get(path, params=request_params)
 
                 if response.status_code == 429:
@@ -106,30 +118,33 @@ class OpenTripMapClient:
                 response.raise_for_status()
                 return response.json()
 
+            # httpx exceptions embed the request URL, which contains the API
+            # key, so they are never chained (`from None`) or stringified.
             except httpx.HTTPStatusError as e:
+                status = e.response.status_code
                 last_error = OpenTripMapError(
-                    f"API error: {e.response.status_code} - {e.response.text}",
-                    status_code=e.response.status_code,
+                    _STATUS_MESSAGES.get(status, f"OpenTripMap API error ({status})."),
+                    status_code=status,
                 )
-                if e.response.status_code >= 500:
+                if status >= 500:
                     # Server error — retry
                     await asyncio.sleep(RETRY_DELAY * (2**attempt))
                     continue
-                raise last_error from e
+                raise last_error from None
 
-            except httpx.TimeoutException as e:
-                last_error = OpenTripMapError(f"Request timed out: {e}")
+            except httpx.TimeoutException:
+                last_error = OpenTripMapError("OpenTripMap request timed out.")
                 if attempt < MAX_RETRIES - 1:
                     await asyncio.sleep(RETRY_DELAY)
                     continue
 
             except httpx.RequestError as e:
-                last_error = OpenTripMapError(f"Network error: {e}")
+                last_error = OpenTripMapError(f"Network error reaching OpenTripMap ({type(e).__name__}).")
                 if attempt < MAX_RETRIES - 1:
                     await asyncio.sleep(RETRY_DELAY)
                     continue
 
-        raise last_error or OpenTripMapError("Request failed after retries")
+        raise last_error or OpenTripMapError("OpenTripMap request failed after retries.")
 
     # ── Endpoint Methods ────────────────────────────────────────────
 
@@ -325,7 +340,7 @@ class OpenTripMapClient:
         Returns:
             PlaceDetail with full information
         """
-        data = await self._request(f"xid/{xid}", lang=lang)
+        data = await self._request(f"xid/{validation.xid(xid)}", lang=lang)
         return PlaceDetail.model_validate(data)
 
     async def get_multiple_details(
@@ -354,7 +369,7 @@ class OpenTripMapClient:
                     detail = await self.xid(place_xid, lang=lang)
                     results[idx] = detail
                 except Exception as e:
-                    logger.warning(f"Failed to fetch details for {place_xid}: {e}")
+                    logger.warning("Failed to fetch details for %r: %s", place_xid[:64], e)
 
         await asyncio.gather(*[fetch_one(i, x) for i, x in enumerate(xids)])
         return [r for r in results if r is not None]
@@ -362,7 +377,7 @@ class OpenTripMapClient:
 
 # ── OSRM Client ─────────────────────────────────────────────────────
 
-OSRM_BASE_URL = "http://router.project-osrm.org"
+OSRM_BASE_URL = "https://router.project-osrm.org"
 
 class OSRMError(Exception):
     """Custom exception for OSRM API errors."""
@@ -405,6 +420,10 @@ class OSRMClient:
             end_lon, end_lat: Destination coordinates
             profile: 'driving', 'walking', or 'cycling'
         """
+        if profile not in {"driving", "walking", "cycling"}:
+            raise OSRMError(f"Unsupported OSRM profile: {profile!r}")
+        validation.lat_lon(start_lat, start_lon, "start")
+        validation.lat_lon(end_lat, end_lon, "end")
         # OSRM public API uses driving, walking, cycling
         path = f"/route/v1/{profile}/{start_lon},{start_lat};{end_lon},{end_lat}"
         params = {"overview": "false"}
@@ -442,6 +461,8 @@ class OSRMClient:
             )
 
         except httpx.HTTPStatusError as e:
-            raise OSRMError(f"OSRM API error: {e.response.status_code}") from e
+            raise OSRMError(f"OSRM API error: {e.response.status_code}") from None
+        except OSRMError:
+            raise
         except Exception as e:
-            raise OSRMError(f"Failed to fetch route: {str(e)}") from e
+            raise OSRMError(f"Failed to fetch route ({type(e).__name__}).") from e
