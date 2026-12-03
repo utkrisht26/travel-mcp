@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: uv sync --locked
+      - name: Offline tests
+        run: uv run pytest
+
+  build:
+    name: Build package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Build sdist and wheel
+        run: uv build
+      - name: Check the wheel ships the bundled data and licence
+        run: |
+          python - <<'EOF'
+          import glob, zipfile
+          names = zipfile.ZipFile(glob.glob("dist/*.whl")[0]).namelist()
+          for required in ("travel_mcp/data/countries.json", "travel_mcp/data/NOTICE.md"):
+              assert required in names, f"missing {required}"
+          assert any(n.endswith("licenses/LICENSE") for n in names), "missing LICENSE"
+          print("wheel contents OK")
+          EOF
+      # Install the wheel the way `uvx travel-mcp` does: fresh environment, newest
+      # dependency versions allowed by pyproject.toml (not the lock file). This
+      # catches a new major release of a dependency breaking the server.
+      - name: Test the installed wheel with the newest allowed dependencies
+        run: |
+          uv venv /tmp/fresh
+          uv pip install --python /tmp/fresh dist/*.whl pytest
+          uv pip list --python /tmp/fresh
+          cd tests && /tmp/fresh/bin/python -m pytest -p no:cacheprovider -m "not live" .

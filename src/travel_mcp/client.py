@@ -14,7 +14,7 @@ import logging
 
 import httpx
 
-from . import validation
+from . import __version__, validation
 from .models import (
     GeonameResult,
     PlaceDetail,
@@ -113,6 +113,13 @@ class OpenTripMapClient:
         Raises:
             OpenTripMapError: On API errors after retries
         """
+        if not self.api_key:
+            raise OpenTripMapError(
+                "OPENTRIPMAP_API_KEY is not set. Get a free key at "
+                "https://dev.opentripmap.org/register and add it to the \"env\" "
+                "section of this server in your MCP client config.",
+                status_code=401,
+            )
         language = validation.lang(lang or self.default_lang)
         path = f"/{language}/places/{endpoint}"
 
@@ -416,7 +423,7 @@ OSRM_PROFILE_PATHS = {
     "cycling": "routed-bike",
 }
 OSRM_MIN_INTERVAL = 1.0  # seconds between requests
-USER_AGENT = "travel-mcp/0.1.0 (MCP travel planning server)"
+USER_AGENT = f"travel-mcp/{__version__} (+https://github.com/utkrisht26/travel-mcp)"
 
 class OSRMError(Exception):
     """Custom exception for OSRM API errors."""

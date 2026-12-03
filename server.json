@@ -1,0 +1,33 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.utkrisht26/travel-mcp",
+  "title": "Travel MCP",
+  "description": "Trip planning for AI agents: places, routing, weather, currency, timezones and country info.",
+  "repository": {
+    "url": "https://github.com/utkrisht26/travel-mcp",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/utkrisht26/travel-mcp",
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "travel-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "OPENTRIPMAP_API_KEY",
+          "description": "Free OpenTripMap API key (https://dev.opentripmap.org/register). Needed for the place tools.",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}
