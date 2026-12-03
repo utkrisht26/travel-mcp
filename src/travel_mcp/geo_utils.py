@@ -17,6 +17,13 @@ import unicodedata
 from datetime import datetime, timezone
 from importlib import resources
 
+# Imported eagerly, on the importing (main) thread, on purpose: this pulls in
+# numpy's native DLLs. Loading DLLs from a background thread on Windows holds
+# the OS loader lock, and any thread the event loop starts meanwhile (e.g. for
+# DNS lookups) deadlocks waiting for it. Only the data loading in
+# _timezone_finder() is safe to run in the background warm-up thread.
+from timezonefinder import TimezoneFinder
+
 from . import validation
 from .models import TimezoneInfo, TravelEstimate, CountryInfo
 
@@ -124,8 +131,6 @@ def estimate_travel_time(
 @functools.cache
 def _timezone_finder():
     """Build the TimezoneFinder once; constructing it loads its data files (slow)."""
-    from timezonefinder import TimezoneFinder
-
     return TimezoneFinder()
 
 

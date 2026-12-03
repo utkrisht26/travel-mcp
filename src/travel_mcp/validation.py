@@ -23,7 +23,6 @@ MAX_NAME_LEN = 200
 VALID_RATES = {"1", "2", "3", "1h", "2h", "3h"}
 
 _XID_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
-_LANG_RE = re.compile(r"^[a-z]{2}$")
 _COUNTRY_CODE_RE = re.compile(r"^[A-Za-z]{2}$")
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 _KIND_RE = re.compile(r"^[a-z0-9_]{1,64}$")
@@ -51,9 +50,13 @@ def limit(value: int, maximum: int = MAX_LIMIT, name: str = "limit") -> None:
         raise InputError(f"{name} must be between 1 and {maximum}.")
 
 
+# OpenTripMap only serves these languages; anything else is a 400.
+SUPPORTED_LANGS = ("en", "ru")
+
+
 def lang(value: str) -> str:
-    if not _LANG_RE.fullmatch(value or ""):
-        raise InputError("lang must be a 2-letter lowercase language code, e.g. 'en'.")
+    if value not in SUPPORTED_LANGS:
+        raise InputError(f"lang must be one of: {', '.join(SUPPORTED_LANGS)} (OpenTripMap supports only these).")
     return value
 
 

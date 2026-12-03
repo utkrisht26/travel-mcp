@@ -9,6 +9,7 @@ Handles all direct communication with the API including:
 """
 
 import asyncio
+import collections
 import logging
 
 import httpx
@@ -28,6 +29,12 @@ DEFAULT_LANG = "en"
 DEFAULT_TIMEOUT = 30.0
 MAX_RETRIES = 3
 RETRY_DELAY = 1.0  # seconds
+# OpenTripMap rate-limits each key to about 10 requests in any rolling
+# 2-second window (measured on a free key: the 11th request inside 2 s gets
+# 429, whether sent as a burst or at 5-8/s; 4/s sustained is fine). Stay
+# under that, with margin, across all concurrent tool calls.
+RATE_LIMIT_REQUESTS = 8
+RATE_LIMIT_WINDOW = 2.1  # seconds
 
 # Generic, caller-safe messages for upstream HTTP errors. The upstream
 # response body is never forwarded: it is untrusted text that would go
@@ -55,6 +62,21 @@ class OpenTripMapClient:
         self.api_key = api_key
         self.default_lang = default_lang
         self._client: httpx.AsyncClient | None = None
+        self._recent: collections.deque[float] = collections.deque()
+        self._limiter = asyncio.Lock()
+
+    async def _acquire_slot(self) -> None:
+        """Wait until another request fits in the rolling rate-limit window."""
+        async with self._limiter:
+            loop = asyncio.get_running_loop()
+            while True:
+                now = loop.time()
+                while self._recent and now - self._recent[0] >= RATE_LIMIT_WINDOW:
+                    self._recent.popleft()
+                if len(self._recent) < RATE_LIMIT_REQUESTS:
+                    self._recent.append(now)
+                    return
+                await asyncio.sleep(RATE_LIMIT_WINDOW - (now - self._recent[0]))
 
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create the HTTP client (lazy init)."""
@@ -106,6 +128,7 @@ class OpenTripMapClient:
             try:
                 # Never log request_params: it contains the API key.
                 logger.debug("API request (attempt %d): %s", attempt + 1, path)
+                await self._acquire_slot()
                 response = await client.get(path, params=request_params)
 
                 if response.status_code == 429:
@@ -170,6 +193,10 @@ class OpenTripMapClient:
             params["country"] = country
 
         data = await self._request("geoname", params=params, lang=lang)
+        # Unknown names come back as HTTP 200 with {"status": "NOT_FOUND"}.
+        if not isinstance(data, dict) or data.get("status") != "OK":
+            where = f" in {country}" if country else ""
+            raise OpenTripMapError(f"No place named '{name}'{where} was found.", status_code=404)
         return GeonameResult.model_validate(data)
 
     async def radius(
@@ -377,7 +404,19 @@ class OpenTripMapClient:
 
 # ── OSRM Client ─────────────────────────────────────────────────────
 
-OSRM_BASE_URL = "https://router.project-osrm.org"
+# The FOSSGIS OSRM servers run a separate instance per profile. The old
+# router.project-osrm.org demo only serves the car profile and silently
+# ignores "walking"/"cycling", returning the driving route for all three.
+# Usage policy (https://routing.openstreetmap.de/about.html): at most one
+# request per second, no heavy use, and an identifying User-Agent.
+OSRM_BASE_URL = "https://routing.openstreetmap.de"
+OSRM_PROFILE_PATHS = {
+    "driving": "routed-car",
+    "walking": "routed-foot",
+    "cycling": "routed-bike",
+}
+OSRM_MIN_INTERVAL = 1.0  # seconds between requests
+USER_AGENT = "travel-mcp/0.1.0 (MCP travel planning server)"
 
 class OSRMError(Exception):
     """Custom exception for OSRM API errors."""
@@ -388,6 +427,8 @@ class OSRMClient:
 
     def __init__(self):
         self._client: httpx.AsyncClient | None = None
+        self._throttle = asyncio.Lock()
+        self._last_request = 0.0
 
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create the HTTP client (lazy init)."""
@@ -395,9 +436,18 @@ class OSRMClient:
             self._client = httpx.AsyncClient(
                 base_url=OSRM_BASE_URL,
                 timeout=DEFAULT_TIMEOUT,
-                headers={"User-Agent": "travel-mcp-client/1.0"},
+                headers={"User-Agent": USER_AGENT},
             )
         return self._client
+
+    async def _wait_turn(self) -> None:
+        """Space requests at least OSRM_MIN_INTERVAL apart (server usage policy)."""
+        async with self._throttle:
+            loop = asyncio.get_running_loop()
+            wait = self._last_request + OSRM_MIN_INTERVAL - loop.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_request = loop.time()
 
     async def close(self) -> None:
         """Close the HTTP client."""
@@ -420,16 +470,19 @@ class OSRMClient:
             end_lon, end_lat: Destination coordinates
             profile: 'driving', 'walking', or 'cycling'
         """
-        if profile not in {"driving", "walking", "cycling"}:
+        if profile not in OSRM_PROFILE_PATHS:
             raise OSRMError(f"Unsupported OSRM profile: {profile!r}")
         validation.lat_lon(start_lat, start_lon, "start")
         validation.lat_lon(end_lat, end_lon, "end")
-        # OSRM public API uses driving, walking, cycling
-        path = f"/route/v1/{profile}/{start_lon},{start_lat};{end_lon},{end_lat}"
+        # Each FOSSGIS instance serves one profile; the profile segment in the
+        # OSRM URL itself is ignored, so it is always "driving".
+        instance = OSRM_PROFILE_PATHS[profile]
+        path = f"/{instance}/route/v1/driving/{start_lon},{start_lat};{end_lon},{end_lat}"
         params = {"overview": "false"}
 
         client = await self._get_client()
         try:
+            await self._wait_turn()
             response = await client.get(path, params=params)
             response.raise_for_status()
             data = response.json()

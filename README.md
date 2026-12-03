@@ -153,7 +153,7 @@ Add to your `claude_desktop_config.json`:
 | Source | What It Provides | API Key? |
 |--------|-----------------|----------|
 | [OpenTripMap](https://opentripmap.io/) | 10M+ POIs worldwide | ✅ Free key required |
-| [OSRM](https://project-osrm.org/) | Road routing (drive/walk/cycle) | ❌ No key |
+| [OSRM](https://project-osrm.org/) via [FOSSGIS](https://routing.openstreetmap.de/about.html) | Routing (drive/walk/cycle), max 1 req/s | ❌ No key |
 | [Open-Meteo](https://open-meteo.com/) | Weather forecasts | ❌ No key |
 | [Frankfurter](https://frankfurter.dev/) | Currency exchange (ECB rates) | ❌ No key |
 | [REST Countries](https://gitlab.com/restcountries/restcountries) data | Country information (bundled snapshot) | ❌ Offline |
