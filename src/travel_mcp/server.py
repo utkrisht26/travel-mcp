@@ -33,12 +33,14 @@ import json
 import logging
 import os
 import threading
-from typing import Literal
+from typing import Literal, NoReturn
 
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
-from . import validation
+from . import __version__, validation
 from .validation import InputError
 from .categories import (
     ITINERARY_PRESETS,
@@ -52,6 +54,7 @@ from .currency_client import CurrencyClient, CurrencyError
 from .geo_utils import (
     _timezone_finder,
     estimate_travel_time,
+    haversine_distance,
     get_country_info as fetch_country_info,
     get_timezone_for_coordinates,
 )
@@ -84,6 +87,9 @@ mcp = FastMCP(
         "and get country information — all with zero extra API keys beyond OpenTripMap."
     ),
 )
+# FastMCP has no version argument and would report the MCP SDK's version to
+# clients; report this package's version instead.
+mcp._mcp_server.version = __version__
 
 
 
@@ -120,6 +126,15 @@ currency_client = CurrencyClient()
 
 Lang = Literal["en", "ru"]
 
+# Every tool only reads data. "Online" tools call third-party APIs; the
+# offline ones use bundled data (categories, timezones, countries).
+ONLINE_READ_ONLY = ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True
+)
+OFFLINE_READ_ONLY = ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+)
+
 
 def _warm_timezone_finder() -> None:
     """Load timezonefinder's data in the background so the first lookup is fast."""
@@ -135,17 +150,43 @@ threading.Thread(target=_warm_timezone_finder, name="tz-warmup", daemon=True).st
 # ── Helper Functions ────────────────────────────────────────────────
 
 
+def _dedupe(places: list[PlaceListItem]) -> list[PlaceListItem]:
+    """
+    Drop unnamed places and repeats of the same place.
+
+    OpenTripMap often lists one landmark twice (e.g. its Wikidata entry and
+    its OpenStreetMap node). Keep the first, best-ranked copy of any place
+    whose name matches one already kept within DUPLICATE_RADIUS_KM.
+    """
+    kept: list[PlaceListItem] = []
+    for p in places:
+        if not p.name:
+            continue
+        name = p.name.casefold().strip()
+        duplicate = any(
+            k.name.casefold().strip() == name
+            and (
+                p.point is None
+                or k.point is None
+                or haversine_distance(p.point.lat, p.point.lon, k.point.lat, k.point.lon)
+                <= DUPLICATE_RADIUS_KM
+            )
+            for k in kept
+        )
+        if not duplicate:
+            kept.append(p)
+    return kept
+
+
 def _serialize_places(places: list[PlaceListItem]) -> list[dict]:
-    """Convert place list items to serializable dicts, filtering unnamed."""
-    return [
-        p.model_dump(exclude_none=True)
-        for p in places
-        if p.name  # skip unnamed places — they're not useful for itineraries
-    ]
+    """Convert place list items to serializable dicts, dropping unnamed and duplicate places."""
+    return [p.model_dump(exclude_none=True) for p in _dedupe(places)]
 
 
 # Concurrent OpenTripMap requests per discover_destination call.
 DISCOVERY_CONCURRENCY = 5
+# Same-named places closer than this are treated as one place.
+DUPLICATE_RADIUS_KM = 0.3
 
 
 def _rank_key(p: PlaceListItem) -> tuple:
@@ -155,24 +196,27 @@ def _rank_key(p: PlaceListItem) -> tuple:
 
 def _top_places(places: list[PlaceListItem], n: int) -> list[PlaceListItem]:
     """Named places ranked by _rank_key, trimmed to n."""
-    return sorted((p for p in places if p.name), key=_rank_key)[:n]
+    return _dedupe(sorted(places, key=_rank_key))[:n]
 
 
-def _error_response(message: str) -> str:
-    """Create a standardized error response."""
-    return json.dumps({"error": message})
+def _unexpected(e: Exception) -> NoReturn:
+    """
+    Turn an unexpected exception into a tool error with a generic message.
 
-
-def _unexpected(e: Exception) -> str:
-    """Log an unexpected failure server-side; return only a generic message to the caller."""
+    Failures are raised as ToolError so MCP clients receive isError=true
+    instead of a normal-looking result. ToolErrors raised deliberately inside
+    a tool's try block pass through unchanged.
+    """
+    if isinstance(e, ToolError):
+        raise e
     logger.exception("Unexpected tool error")
-    return _error_response(f"Unexpected error ({type(e).__name__}). Please try again.")
+    raise ToolError(f"Unexpected error ({type(e).__name__}). Please try again.") from None
 
 
 # ── Tool 1: Geocode Place ──────────────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(title="Geocode a place", annotations=ONLINE_READ_ONLY)
 async def geocode_place(
     name: str,
     country: str | None = None,
@@ -199,17 +243,17 @@ async def geocode_place(
         result = await client.geoname(name=name, country=country, lang=lang)
         return json.dumps(result.model_dump(exclude_none=True), indent=2)
     except OpenTripMapError as e:
-        return _error_response(f"Geocoding failed for '{name}': {e}")
+        raise ToolError(f"Geocoding failed for '{name}': {e}")
     except InputError as e:
-        return _error_response(str(e))
+        raise ToolError(str(e))
     except Exception as e:
-        return _unexpected(e)
+        _unexpected(e)
 
 
 # ── Tool 2: Search Places Nearby ───────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(title="Search places nearby", annotations=ONLINE_READ_ONLY)
 async def search_places_nearby(
     lat: float,
     lon: float,
@@ -263,17 +307,17 @@ async def search_places_nearby(
             indent=2,
         )
     except OpenTripMapError as e:
-        return _error_response(f"Radius search failed: {e}")
+        raise ToolError(f"Radius search failed: {e}")
     except InputError as e:
-        return _error_response(str(e))
+        raise ToolError(str(e))
     except Exception as e:
-        return _unexpected(e)
+        _unexpected(e)
 
 
 # ── Tool 3: Search Places in Area ──────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(title="Search places in an area", annotations=ONLINE_READ_ONLY)
 async def search_places_in_area(
     lon_min: float,
     lat_min: float,
@@ -336,17 +380,17 @@ async def search_places_in_area(
             indent=2,
         )
     except OpenTripMapError as e:
-        return _error_response(f"Bounding box search failed: {e}")
+        raise ToolError(f"Bounding box search failed: {e}")
     except InputError as e:
-        return _error_response(str(e))
+        raise ToolError(str(e))
     except Exception as e:
-        return _unexpected(e)
+        _unexpected(e)
 
 
 # ── Tool 4: Autosuggest Places ─────────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(title="Autosuggest places", annotations=ONLINE_READ_ONLY)
 async def autosuggest_places(
     name: str,
     lat: float | None = None,
@@ -406,17 +450,17 @@ async def autosuggest_places(
             indent=2,
         )
     except OpenTripMapError as e:
-        return _error_response(f"Autosuggest failed: {e}")
+        raise ToolError(f"Autosuggest failed: {e}")
     except InputError as e:
-        return _error_response(str(e))
+        raise ToolError(str(e))
     except Exception as e:
-        return _unexpected(e)
+        _unexpected(e)
 
 
 # ── Tool 5: Get Place Details ──────────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(title="Get place details", annotations=ONLINE_READ_ONLY)
 async def get_place_details(
     xid: str,
     lang: Lang = "en",
@@ -442,17 +486,17 @@ async def get_place_details(
         result["formatted_summary"] = detail.summary
         return json.dumps(result, indent=2)
     except OpenTripMapError as e:
-        return _error_response(f"Failed to get details for '{xid[:64]}': {e}")
+        raise ToolError(f"Failed to get details for '{xid[:64]}': {e}")
     except InputError as e:
-        return _error_response(str(e))
+        raise ToolError(str(e))
     except Exception as e:
-        return _unexpected(e)
+        _unexpected(e)
 
 
 # ── Tool 6: Get Multiple Place Details ─────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(title="Get details for several places", annotations=ONLINE_READ_ONLY)
 async def get_multiple_place_details(
     xids: list[str],
     lang: Lang = "en",
@@ -470,7 +514,7 @@ async def get_multiple_place_details(
         JSON array of full place details for each successfully fetched place.
     """
     if len(xids) > validation.MAX_DETAIL_FETCH:
-        return _error_response(f"Too many IDs. Please limit to {validation.MAX_DETAIL_FETCH} or fewer.")
+        raise ToolError(f"Too many IDs. Please limit to {validation.MAX_DETAIL_FETCH} or fewer.")
 
     try:
         for x in xids:
@@ -493,17 +537,17 @@ async def get_multiple_place_details(
             response["not_found"] = failed
         return json.dumps(response, indent=2)
     except OpenTripMapError as e:
-        return _error_response(f"Batch detail fetch failed: {e}")
+        raise ToolError(f"Batch detail fetch failed: {e}")
     except InputError as e:
-        return _error_response(str(e))
+        raise ToolError(str(e))
     except Exception as e:
-        return _unexpected(e)
+        _unexpected(e)
 
 
 # ── Tool 7: Discover Destination (Composite) ──────────────────────
 
 
-@mcp.tool()
+@mcp.tool(title="Discover a destination", annotations=ONLINE_READ_ONLY)
 async def discover_destination(
     destination: str,
     radius: int = 10000,
@@ -547,7 +591,7 @@ async def discover_destination(
         # Step 1: Geocode
         geo = await client.geoname(name=destination, lang=lang)
         if not geo.lat or not geo.lon:
-            return _error_response(
+            raise ToolError(
                 f"Could not find coordinates for '{destination}'"
             )
 
@@ -601,17 +645,17 @@ async def discover_destination(
         return json.dumps(result, indent=2)
 
     except OpenTripMapError as e:
-        return _error_response(f"Destination discovery failed: {e}")
+        raise ToolError(f"Destination discovery failed: {e}")
     except InputError as e:
-        return _error_response(str(e))
+        raise ToolError(str(e))
     except Exception as e:
-        return _unexpected(e)
+        _unexpected(e)
 
 
 # ── Tool 8: Get Places by Category ─────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(title="Find places by category", annotations=ONLINE_READ_ONLY)
 async def get_places_by_category(
     lat: float,
     lon: float,
@@ -693,17 +737,17 @@ async def get_places_by_category(
         return json.dumps(result_data, indent=2)
 
     except OpenTripMapError as e:
-        return _error_response(f"Category search failed: {e}")
+        raise ToolError(f"Category search failed: {e}")
     except InputError as e:
-        return _error_response(str(e))
+        raise ToolError(str(e))
     except Exception as e:
-        return _unexpected(e)
+        _unexpected(e)
 
 
 # ── Tool 9: List Available Categories ──────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(title="List place categories", annotations=OFFLINE_READ_ONLY)
 async def list_available_categories() -> str:
     """
     Retrieve the complete taxonomy of available place categories and named thematic presets.
@@ -737,7 +781,7 @@ HEURISTIC_PROFILES = {"flight", "train", "high_speed_train", "bus"}
 ALL_PROFILES = OSRM_PROFILES | HEURISTIC_PROFILES
 
 
-@mcp.tool()
+@mcp.tool(title="Calculate travel time", annotations=ONLINE_READ_ONLY)
 async def calculate_travel_time(
     start_lon: float,
     start_lat: float,
@@ -771,7 +815,7 @@ async def calculate_travel_time(
         JSON with travel distance, duration, formatted time, and the profile used.
     """
     if profile not in ALL_PROFILES:
-        return _error_response(
+        raise ToolError(
             f"Unknown profile '{profile}'. Must be one of: {', '.join(sorted(ALL_PROFILES))}"
         )
 
@@ -800,17 +844,17 @@ async def calculate_travel_time(
             return json.dumps(estimate.model_dump(), indent=2)
 
     except OSRMError as e:
-        return _error_response(f"Travel time calculation failed: {e}")
+        raise ToolError(f"Travel time calculation failed: {e}")
     except InputError as e:
-        return _error_response(str(e))
+        raise ToolError(str(e))
     except Exception as e:
-        return _unexpected(e)
+        _unexpected(e)
 
 
 # ── Tool 11: Weather Forecast ──────────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(title="Get weather forecast", annotations=ONLINE_READ_ONLY)
 async def get_weather_forecast(
     lat: float,
     lon: float,
@@ -838,17 +882,17 @@ async def get_weather_forecast(
         forecast = await weather_client.get_forecast(lat=lat, lon=lon, days=days)
         return json.dumps(forecast.model_dump(), indent=2)
     except WeatherError as e:
-        return _error_response(f"Weather forecast failed: {e}")
+        raise ToolError(f"Weather forecast failed: {e}")
     except InputError as e:
-        return _error_response(str(e))
+        raise ToolError(str(e))
     except Exception as e:
-        return _unexpected(e)
+        _unexpected(e)
 
 
 # ── Tool 12: Currency Conversion ───────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(title="Convert currency", annotations=ONLINE_READ_ONLY)
 async def convert_currency(
     amount: float,
     from_currency: str,
@@ -879,17 +923,17 @@ async def convert_currency(
         )
         return json.dumps(result.model_dump(), indent=2)
     except CurrencyError as e:
-        return _error_response(f"Currency conversion failed: {e}")
+        raise ToolError(f"Currency conversion failed: {e}")
     except InputError as e:
-        return _error_response(str(e))
+        raise ToolError(str(e))
     except Exception as e:
-        return _unexpected(e)
+        _unexpected(e)
 
 
 # ── Tool 13: Timezone Info ─────────────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(title="Get timezone info", annotations=OFFLINE_READ_ONLY)
 async def get_timezone_info(
     lat: float,
     lon: float,
@@ -915,15 +959,15 @@ async def get_timezone_info(
         info = await asyncio.to_thread(get_timezone_for_coordinates, lat=lat, lon=lon)
         return json.dumps(info.model_dump(), indent=2)
     except InputError as e:
-        return _error_response(str(e))
+        raise ToolError(str(e))
     except Exception as e:
-        return _unexpected(e)
+        _unexpected(e)
 
 
 # ── Tool 14: Country Info ──────────────────────────────────────────
 
 
-@mcp.tool()
+@mcp.tool(title="Get country info", annotations=OFFLINE_READ_ONLY)
 async def get_country_info(
     country_name: str,
 ) -> str:
@@ -947,9 +991,9 @@ async def get_country_info(
         info = fetch_country_info(country_name=country_name)
         return json.dumps(info.model_dump(), indent=2)
     except ValueError as e:
-        return _error_response(str(e))
+        raise ToolError(str(e))
     except Exception as e:
-        return _unexpected(e)
+        _unexpected(e)
 
 
 # ── Resource: Category Taxonomy ─────────────────────────────────────

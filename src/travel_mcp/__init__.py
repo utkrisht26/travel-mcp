@@ -1,8 +1,14 @@
 """
-OpenTripMap MCP Server.
+All-in-One Travel MCP Server.
 
-A Model Context Protocol server providing access to the OpenTripMap database
-of 10M+ tourist attractions and points of interest worldwide.
+A Model Context Protocol server for AI travel planning: POI discovery
+(OpenTripMap), routing (OSRM), weather (Open-Meteo), currency (Frankfurter),
+plus offline timezone and country information.
 """
 
-__version__ = "0.1.0"
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("travel-mcp")
+except PackageNotFoundError:  # running from a source checkout without installing
+    __version__ = "0.0.0+local"

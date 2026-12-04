@@ -4,17 +4,50 @@ version = "0.1.0"
 description = "All-in-one travel MCP server — POI discovery, multi-modal routing, weather, currency, timezone & country info (14 tools)"
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "utkrisht" }]
+keywords = ["mcp", "model-context-protocol", "travel", "trip-planning", "opentripmap", "weather", "routing", "ai-agents"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: GIS",
+]
+# Upper bounds stop `uvx travel-mcp` from pulling in a new major version that
+# breaks the server (mcp 2.x renamed FastMCP). CI's package job installs the
+# newest allowed versions, so raise a bound only after that job passes.
 dependencies = [
-    "httpx>=0.28.1",
-    "mcp[cli]>=1.27.0",
-    "pydantic>=2.13.3",
-    "python-dotenv>=1.2.2",
-    "timezonefinder>=8.2.4",
+    "httpx>=0.28.1,<1",
+    "mcp>=1.30.0,<2",
+    "pydantic>=2.13.3,<3",
+    "python-dotenv>=1.2.2,<2",
+    "timezonefinder>=8.2.4,<10",
     "tzdata>=2025.2",
 ]
 
+[project.urls]
+Homepage = "https://github.com/utkrisht26/travel-mcp"
+Repository = "https://github.com/utkrisht26/travel-mcp"
+Issues = "https://github.com/utkrisht26/travel-mcp/issues"
+
 [project.scripts]
 travel-mcp = "travel_mcp.server:main"
+
+[dependency-groups]
+dev = [
+    "mcp[cli]>=1.30.0",
+    "pytest>=8.3",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["live: calls real third-party APIs (needs network and OPENTRIPMAP_API_KEY)"]
+addopts = "-m 'not live'"
 
 [build-system]
 requires = ["uv_build>=0.8.10,<0.9.0"]

@@ -1,5 +1,7 @@
 # All-in-One Travel MCP Server
 
+<!-- mcp-name: io.github.utkrisht26/travel-mcp -->
+
 A comprehensive [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for AI-powered travel planning.
 
 Combines **POI discovery** (10M+ places), **multi-modal travel routing**, **weather forecasts**, **currency conversion**, **timezone lookups**, and **country information** — all in one server.
@@ -58,63 +60,67 @@ Combines **POI discovery** (10M+ places), **multi-modal travel routing**, **weat
 
 Ready-to-use category combinations for common travel themes:
 
-- **sightseeing** — landmarks, cultural sites, historic monuments
-- **nature** — beaches, mountains, parks, reserves
-- **culture** — museums, theatres, archaeological sites
+- **sightseeing** — interesting places, cultural and historic sites, monuments
+- **nature** — beaches, mountain peaks, parks and gardens, nature reserves
+- **culture** — museums, theatres, historic sites, archaeology
 - **food_and_drink** — restaurants, cafes, bars, pubs
-- **adventure** — sports, diving, surfing, amusement parks
-- **family_friendly** — parks, museums, beaches, amusements
-- **nightlife** — bars, pubs, entertainment
-- **shopping** — malls, markets, supermarkets
-- **architecture** — bridges, towers, castles, palaces
+- **adventure** — sports, climbing, diving, surfing, amusement and water parks
+- **religious** — churches, cathedrals, mosques, synagogues, temples
+- **family_friendly** — amusements, museums, parks, beaches, nature reserves
+- **nightlife** — bars, pubs, theatres, nightclubs
+- **shopping** — shops, malls, marketplaces
+- **architecture** — bridges, towers, skyscrapers, castles, palaces, lighthouses
+- **all_attractions** — a broad mix of the above
+
+Place results include `popularity` (1–3, 3 = most popular; 0 = unrated) and
+`cultural_heritage` (true/false).
 
 ## Quick Start
 
-### 1. Get an API Key
+### 1. Get a free API key
 
-Register for a free API key at [dev.opentripmap.org](https://dev.opentripmap.org/register).
+Register at [dev.opentripmap.org](https://dev.opentripmap.org/register). It is the only
+key you need; the other data sources need none.
 
-### 2. Set Up
+### 2. Add the server to your MCP client
 
-```bash
-# Clone and install
-cd travel-mcp
-cp .env.example .env
-# Edit .env and add your OpenTripMap API key
-
-# Install dependencies
-uv sync
-```
-
-### 3. Run
-
-```bash
-# Run directly
-uv run travel-mcp
-
-# Or with the MCP inspector for testing
-uv run mcp dev src/travel_mcp/server.py
-```
-
-### 4. Configure in Claude Desktop
-
-Add to your `claude_desktop_config.json`:
+The server runs locally with [`uvx`](https://docs.astral.sh/uv/) (install `uv` first).
+For **Claude Desktop**, add this to `claude_desktop_config.json`:
 
 ```json
 {
   "mcpServers": {
     "travel": {
-      "command": "uv",
-      "args": [
-        "--directory", "/absolute/path/to/travel-mcp",
-        "run", "travel-mcp"
-      ],
+      "command": "uvx",
+      "args": ["travel-mcp"],
       "env": {
         "OPENTRIPMAP_API_KEY": "your_api_key_here"
       }
     }
   }
 }
+```
+
+For **Claude Code**:
+
+```bash
+claude mcp add travel --env OPENTRIPMAP_API_KEY=your_api_key_here -- uvx travel-mcp
+```
+
+Other clients (Cursor, VS Code, Windsurf, …) take the same command (`uvx travel-mcp`)
+and environment variable in their MCP settings.
+
+Without a key, the five non-place tools (travel time, weather, currency, timezone,
+country info) still work; the place tools return an error explaining how to add one.
+
+### Run from source
+
+```bash
+git clone https://github.com/utkrisht26/travel-mcp
+cd travel-mcp
+cp .env.example .env        # then add your OpenTripMap key
+uv sync
+uv run travel-mcp           # or: uv run mcp dev src/travel_mcp/server.py
 ```
 
 ## Example Workflows
@@ -148,17 +154,55 @@ Add to your `claude_desktop_config.json`:
 4. calculate_travel_time(hotel→restaurant, profile="walking")
 ```
 
-## API & Data Sources
+## Data Sources & Attribution
 
-| Source | What It Provides | API Key? |
-|--------|-----------------|----------|
-| [OpenTripMap](https://opentripmap.io/) | 10M+ POIs worldwide | ✅ Free key required |
-| [OSRM](https://project-osrm.org/) via [FOSSGIS](https://routing.openstreetmap.de/about.html) | Routing (drive/walk/cycle), max 1 req/s | ❌ No key |
-| [Open-Meteo](https://open-meteo.com/) | Weather forecasts | ❌ No key |
-| [Frankfurter](https://frankfurter.dev/) | Currency exchange (ECB rates) | ❌ No key |
-| [REST Countries](https://gitlab.com/restcountries/restcountries) data | Country information (bundled snapshot) | ❌ Offline |
-| [timezonefinder](https://github.com/jannikmi/timezonefinder) + [tzdata](https://pypi.org/project/tzdata/) | Timezone lookup | ❌ Offline |
-| Haversine math | Flight/train/bus estimates | ❌ None |
+| Source | What it provides | API key | Licence / terms |
+|--------|------------------|---------|-----------------|
+| [OpenTripMap](https://opentripmap.io/) | 10M+ places worldwide | Free key | Data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL), Wikidata, Wikipedia |
+| [OSRM](https://project-osrm.org/) via [FOSSGIS](https://routing.openstreetmap.de/about.html) | Driving, walking and cycling routes | None | Routes © OpenStreetMap contributors (ODbL); light use, max 1 request/s |
+| [Open-Meteo](https://open-meteo.com/) | Weather forecasts | None | [CC BY 4.0](https://open-meteo.com/en/license); free API is for non-commercial use |
+| [Frankfurter](https://frankfurter.dev/) | Exchange rates (European Central Bank) | None | Free, open source |
+| [REST Countries](https://gitlab.com/restcountries/restcountries) data | Country information (bundled) | None, offline | ODbL 1.0, see `src/travel_mcp/data/NOTICE.md` |
+| [timezonefinder](https://github.com/jannikmi/timezonefinder) + [tzdata](https://pypi.org/project/tzdata/) | Timezone lookup | None, offline | MIT / Apache-2.0 |
+| Haversine math | Flight, train and bus estimates | None | — |
+
+Weather data by [Open-Meteo.com](https://open-meteo.com/). Map data © OpenStreetMap
+contributors. If you build this server into a **commercial** product, check each
+provider's terms first: Open-Meteo's free API and the FOSSGIS routing servers are
+not meant for commercial or heavy use.
+
+### Rate limits
+
+- **OpenTripMap:** about 10 requests per 2 seconds per key. The server paces its own
+  requests to stay under this.
+- **FOSSGIS routing:** at most 1 request per second; the server spaces routing calls.
+- **Open-Meteo free tier:** under 10,000 calls per day.
+
+## Privacy
+
+The server runs on your machine and stores nothing. To answer a request it sends
+the parameters of that request to the provider that serves it:
+
+| Provider | Receives |
+|----------|----------|
+| OpenTripMap | Place names, coordinates, categories, your API key |
+| FOSSGIS (OSRM) | Start and end coordinates of routes |
+| Open-Meteo | Coordinates for weather |
+| Frankfurter | Currency codes and amounts |
+
+Timezone, country and category lookups never leave your machine. Each provider's
+own privacy policy applies to the data it receives. Your API key is never written
+to the server's logs.
+
+## Development
+
+```bash
+uv sync                      # installs the dev tools (pytest, mcp CLI)
+uv run pytest                # offline tests, no network or key needed
+uv run pytest -m live        # optional: also calls the real APIs (needs a key)
+```
+
+CI runs the offline tests on Linux, macOS and Windows.
 
 ## Updating the country data
 
@@ -166,13 +210,14 @@ Add to your `claude_desktop_config.json`:
 REST Countries dataset (the public v3.1 API has been retired). To refresh it:
 
 ```bash
-curl -sSL -o countriesV3.1.json   https://gitlab.com/restcountries/restcountries/-/raw/master/src/main/resources/countriesV3.1.json
+curl -sSL -o countriesV3.1.json \
+  https://gitlab.com/restcountries/restcountries/-/raw/master/src/main/resources/countriesV3.1.json
 python scripts/update_country_data.py countriesV3.1.json
 ```
 
 ## License
 
-MIT
+Code: [MIT](LICENSE).
 
 Bundled country data comes from [REST Countries](https://gitlab.com/restcountries/restcountries),
 based on [mledoze/countries](https://github.com/mledoze/countries), and is licensed under the
