@@ -12,6 +12,7 @@ import logging
 
 import httpx
 
+from . import validation
 from .models import WeatherForecast, DailyForecast
 
 logger = logging.getLogger(__name__)
@@ -57,12 +58,14 @@ class WeatherClient:
             lon: Longitude
             days: Number of forecast days (1-16, default 7)
         """
+        validation.lat_lon(lat, lon)
+        validation.forecast_days(days)
         params = {
             "latitude": lat,
             "longitude": lon,
             "current": "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m",
             "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,wind_speed_10m_max",
-            "forecast_days": min(days, 16),
+            "forecast_days": days,
             "timezone": "auto",
         }
 
@@ -120,7 +123,7 @@ class WeatherClient:
         except WeatherError:
             raise
         except Exception as e:
-            raise WeatherError(f"Failed to fetch weather: {str(e)}") from e
+            raise WeatherError(f"Failed to fetch weather ({type(e).__name__}).") from e
 
     @staticmethod
     def _weather_code_to_text(code: int) -> str:

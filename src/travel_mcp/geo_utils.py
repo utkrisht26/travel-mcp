@@ -6,14 +6,25 @@ Uses:
 - timezonefinder: Offline timezone lookup from coordinates (no API needed)
 - Haversine formula: Great-circle distance between two points
 - Speed heuristics: Estimated travel times for flight, train, bus
+- Bundled REST Countries snapshot: Offline country information
 """
 
+import functools
+import json
 import logging
 import math
+import unicodedata
 from datetime import datetime, timezone
+from importlib import resources
 
-import httpx
+# Imported eagerly, on the importing (main) thread, on purpose: this pulls in
+# numpy's native DLLs. Loading DLLs from a background thread on Windows holds
+# the OS loader lock, and any thread the event loop starts meanwhile (e.g. for
+# DNS lookups) deadlocks waiting for it. Only the data loading in
+# _timezone_finder() is safe to run in the background warm-up thread.
+from timezonefinder import TimezoneFinder
 
+from . import validation
 from .models import TimezoneInfo, TravelEstimate, CountryInfo
 
 logger = logging.getLogger(__name__)
@@ -42,8 +53,6 @@ SPEED_PROFILES = {
     },
 }
 
-# REST Countries API (free, no key)
-REST_COUNTRIES_BASE = "https://restcountries.com/v3.1"
 
 
 def haversine_distance(
@@ -119,21 +128,19 @@ def estimate_travel_time(
     )
 
 
+@functools.cache
+def _timezone_finder():
+    """Build the TimezoneFinder once; constructing it loads its data files (slow)."""
+    return TimezoneFinder()
+
+
 def get_timezone_for_coordinates(lat: float, lon: float) -> TimezoneInfo:
     """
     Get timezone information for a geographic coordinate using timezonefinder.
 
     This is an offline lookup — no API call needed.
     """
-    try:
-        from timezonefinder import TimezoneFinder
-    except ImportError:
-        raise RuntimeError(
-            "timezonefinder is not installed. Run: uv add timezonefinder"
-        )
-
-    tf = TimezoneFinder()
-    tz_name = tf.timezone_at(lat=lat, lng=lon)
+    tz_name = _timezone_finder().timezone_at(lat=lat, lng=lon)
 
     if tz_name is None:
         return TimezoneInfo(
@@ -143,6 +150,7 @@ def get_timezone_for_coordinates(lat: float, lon: float) -> TimezoneInfo:
             note="Could not determine timezone for these coordinates (likely ocean).",
         )
 
+    # IANA rules come from the `tzdata` package when the OS has none (Windows).
     from zoneinfo import ZoneInfo
 
     tz = ZoneInfo(tz_name)
@@ -158,58 +166,78 @@ def get_timezone_for_coordinates(lat: float, lon: float) -> TimezoneInfo:
     )
 
 
-async def get_country_info(country_name: str) -> CountryInfo:
+# ── Country info (bundled offline data) ─────────────────────────────
+
+
+def _normalize(text: str) -> str:
+    """Casefold, strip accents and collapse whitespace for name matching."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return " ".join(stripped.casefold().split())
+
+
+@functools.cache
+def _countries() -> list[dict]:
+    """Load the bundled country dataset (see scripts/update_country_data.py)."""
+    raw = resources.files(__package__).joinpath("data/countries.json").read_text(encoding="utf-8")
+    return json.loads(raw)
+
+
+def _find_country(query: str) -> dict:
+    q = _normalize(query)
+    countries = _countries()
+
+    # 1) ISO codes: "JP", "JPN", "us"
+    if q.isalpha() and len(q) in (2, 3):
+        for c in countries:
+            if q in (c["cca2"].casefold(), c["cca3"].casefold()):
+                return c
+
+    # 2) Exact name: common, official, native or alternative spellings
+    for c in countries:
+        names = [c["common"], c["official"], *c["native"], *c["alt"]]
+        if q in (_normalize(n) for n in names):
+            return c
+
+    # 3) Partial match on common/official names ("korea", "emirates")
+    if len(q) >= 3:
+        matches = [
+            c for c in countries
+            if q in _normalize(c["common"]) or q in _normalize(c["official"])
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            options = ", ".join(sorted(c["common"] for c in matches)[:8])
+            raise ValueError(f"'{query}' matches several countries: {options}. Please be more specific.")
+
+    raise ValueError(f"Country '{query}' not found.")
+
+
+def get_country_info(country_name: str) -> CountryInfo:
     """
-    Get travel-relevant information about a country from REST Countries API.
+    Get travel-relevant information about a country.
 
-    Free, no API key required.
+    Uses a bundled snapshot of the REST Countries dataset, so there is no
+    network call and no API key.
     """
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        try:
-            response = await client.get(
-                f"{REST_COUNTRIES_BASE}/name/{country_name}",
-                params={"fields": "name,capital,currencies,languages,timezones,population,region,subregion,flags,cca2"},
-            )
-            response.raise_for_status()
-            data = response.json()
+    country_name = validation.text(country_name, "country_name", max_len=100)
+    country = _find_country(country_name)
 
-            if not data:
-                raise ValueError(f"No country found for '{country_name}'")
+    currency_list = [
+        f"{code} ({info['name']} {info['symbol']})".replace(" )", ")")
+        for code, info in country["currencies"].items()
+    ]
 
-            country = data[0]
-
-            # Extract currency info
-            currencies = country.get("currencies", {})
-            currency_list = []
-            for code, info in currencies.items():
-                currency_list.append(f"{code} ({info.get('name', '')} {info.get('symbol', '')})")
-
-            # Extract languages
-            languages = list(country.get("languages", {}).values())
-
-            # Extract capital(s)
-            capitals = country.get("capital", [])
-
-            name_data = country.get("name", {})
-
-            return CountryInfo(
-                name=name_data.get("common", country_name),
-                official_name=name_data.get("official", ""),
-                country_code=country.get("cca2", ""),
-                capital=capitals[0] if capitals else "N/A",
-                currencies=currency_list,
-                languages=languages,
-                timezones=country.get("timezones", []),
-                population=country.get("population", 0),
-                region=country.get("region", ""),
-                subregion=country.get("subregion", ""),
-            )
-
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code == 404:
-                raise ValueError(f"Country '{country_name}' not found.") from e
-            raise ValueError(f"Country info API error: {e.response.status_code}") from e
-        except ValueError:
-            raise
-        except Exception as e:
-            raise ValueError(f"Failed to fetch country info: {str(e)}") from e
+    return CountryInfo(
+        name=country["common"],
+        official_name=country["official"],
+        country_code=country["cca2"],
+        capital=country["capital"][0] if country["capital"] else "N/A",
+        currencies=currency_list,
+        languages=country["languages"],
+        timezones=country["timezones"],
+        population=country["population"],
+        region=country["region"],
+        subregion=country["subregion"],
+    )

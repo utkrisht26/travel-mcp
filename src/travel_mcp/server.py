@@ -28,13 +28,18 @@ Resources provided:
   - opentripmap://categories — Full category taxonomy
 """
 
+import asyncio
 import json
 import logging
 import os
+import threading
+from typing import Literal
 
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 
+from . import validation
+from .validation import InputError
 from .categories import (
     ITINERARY_PRESETS,
     format_categories_for_llm,
@@ -44,7 +49,12 @@ from .categories import (
 )
 from .client import OpenTripMapClient, OpenTripMapError, OSRMClient, OSRMError
 from .currency_client import CurrencyClient, CurrencyError
-from .geo_utils import estimate_travel_time, get_country_info as fetch_country_info, get_timezone_for_coordinates
+from .geo_utils import (
+    _timezone_finder,
+    estimate_travel_time,
+    get_country_info as fetch_country_info,
+    get_timezone_for_coordinates,
+)
 from .models import (
     CategorySearchResult,
     DestinationOverview,
@@ -75,10 +85,51 @@ mcp = FastMCP(
     ),
 )
 
+
+
+class _RedactSecrets(logging.Filter):
+    """Replace the API key in any log record before it is emitted."""
+
+    def __init__(self, secret: str):
+        super().__init__()
+        self._secret = secret
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if self._secret:
+            msg = record.getMessage()
+            if self._secret in msg:
+                record.msg = msg.replace(self._secret, "***")
+                record.args = None
+        return True
+
+
+# httpx logs every request URL at INFO, and OpenTripMap only accepts the key
+# as a query parameter, so request-level logging would write the key to the
+# MCP client's log files. Keep these loggers at WARNING and redact as a backstop.
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
+_redactor = _RedactSecrets(API_KEY)
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(_redactor)
+
 client = OpenTripMapClient(api_key=API_KEY)
 osrm_client = OSRMClient()
 weather_client = WeatherClient()
 currency_client = CurrencyClient()
+
+
+Lang = Literal["en", "ru"]
+
+
+def _warm_timezone_finder() -> None:
+    """Load timezonefinder's data in the background so the first lookup is fast."""
+    try:
+        _timezone_finder()
+    except Exception:
+        logger.exception("Timezone data warm-up failed")
+
+
+threading.Thread(target=_warm_timezone_finder, name="tz-warmup", daemon=True).start()
 
 
 # ── Helper Functions ────────────────────────────────────────────────
@@ -93,9 +144,29 @@ def _serialize_places(places: list[PlaceListItem]) -> list[dict]:
     ]
 
 
+# Concurrent OpenTripMap requests per discover_destination call.
+DISCOVERY_CONCURRENCY = 5
+
+
+def _rank_key(p: PlaceListItem) -> tuple:
+    """Most popular first, cultural heritage breaks ties, then nearest."""
+    return (-(p.popularity or 0), not p.cultural_heritage, p.dist if p.dist is not None else float("inf"))
+
+
+def _top_places(places: list[PlaceListItem], n: int) -> list[PlaceListItem]:
+    """Named places ranked by _rank_key, trimmed to n."""
+    return sorted((p for p in places if p.name), key=_rank_key)[:n]
+
+
 def _error_response(message: str) -> str:
     """Create a standardized error response."""
     return json.dumps({"error": message})
+
+
+def _unexpected(e: Exception) -> str:
+    """Log an unexpected failure server-side; return only a generic message to the caller."""
+    logger.exception("Unexpected tool error")
+    return _error_response(f"Unexpected error ({type(e).__name__}). Please try again.")
 
 
 # ── Tool 1: Geocode Place ──────────────────────────────────────────
@@ -105,7 +176,7 @@ def _error_response(message: str) -> str:
 async def geocode_place(
     name: str,
     country: str | None = None,
-    lang: str = "en",
+    lang: Lang = "en",
 ) -> str:
     """
     Search for the geographic coordinates (latitude and longitude) of a city or destination name.
@@ -116,18 +187,23 @@ async def geocode_place(
     Args:
         name: Name of the city or destination (e.g., "Paris", "Tokyo", "New York"). Provide as specific a name as possible.
         country: Optional ISO 3166-1 alpha-2 country code to disambiguate (e.g., "FR" for France, "JP" for Japan, "US").
-        lang: 2-letter language code for results (default: "en").
+        lang: Result language, "en" or "ru" (the only languages OpenTripMap supports; default "en").
 
     Returns:
         JSON with name, country, lat, lon, population, and timezone.
     """
     try:
+        name = validation.text(name, "name")
+        validation.country_code(country)
+        validation.lang(lang)
         result = await client.geoname(name=name, country=country, lang=lang)
         return json.dumps(result.model_dump(exclude_none=True), indent=2)
     except OpenTripMapError as e:
         return _error_response(f"Geocoding failed for '{name}': {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 2: Search Places Nearby ───────────────────────────────────
@@ -141,7 +217,7 @@ async def search_places_nearby(
     kinds: str | None = None,
     rate: str | None = None,
     limit: int = 20,
-    lang: str = "en",
+    lang: Lang = "en",
 ) -> str:
     """
     Search for points of interest (POIs) like attractions, museums, and restaurants within a specific radius of a geographic point.
@@ -153,14 +229,20 @@ async def search_places_nearby(
         lon: Longitude of the search center (float).
         radius: Search radius in meters (default: 5000, maximum: ~40000).
         kinds: Comma-separated list of category filters (e.g., "museums,historic_architecture"). If unsure of available categories, use `list_available_categories` first.
-        rate: Minimum popularity rating filter. Valid values are "1", "2", "3" (3 is most popular), or stricter thresholds like "1h", "2h", "3h".
+        rate: Minimum popularity filter. "1", "2" or "3" (3 is most popular); add "h" ("1h", "2h", "3h") to return only cultural-heritage places.
         limit: Maximum number of results to return (default: 20). Reduce this for token efficiency.
-        lang: 2-letter language code for results (default: "en").
+        lang: Result language, "en" or "ru" (the only languages OpenTripMap supports; default "en").
 
     Returns:
         JSON array of places with xid, name, kinds, rate, distance, and coordinates.
     """
     try:
+        validation.lat_lon(lat, lon)
+        validation.radius(radius)
+        validation.kinds(kinds)
+        validation.rate(rate)
+        validation.limit(limit)
+        validation.lang(lang)
         places = await client.radius(
             lat=lat,
             lon=lon,
@@ -182,8 +264,10 @@ async def search_places_nearby(
         )
     except OpenTripMapError as e:
         return _error_response(f"Radius search failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 3: Search Places in Area ──────────────────────────────────
@@ -198,7 +282,7 @@ async def search_places_in_area(
     kinds: str | None = None,
     rate: str | None = None,
     limit: int = 20,
-    lang: str = "en",
+    lang: Lang = "en",
 ) -> str:
     """
     Search for points of interest within a defined rectangular geographic bounding box.
@@ -211,14 +295,22 @@ async def search_places_in_area(
         lon_max: Eastern boundary longitude (float).
         lat_max: Northern boundary latitude (float).
         kinds: Comma-separated list of category filters.
-        rate: Minimum popularity rating filter. Valid values are "1", "2", "3", "1h", "2h", "3h".
+        rate: Minimum popularity filter. "1", "2" or "3" (3 is most popular); add "h" ("1h", "2h", "3h") to return only cultural-heritage places.
         limit: Maximum number of results to return (default: 20).
-        lang: 2-letter language code for results (default: "en").
+        lang: Result language, "en" or "ru" (the only languages OpenTripMap supports; default "en").
 
     Returns:
         JSON array of places found within the bounding box.
     """
     try:
+        validation.lat_lon(lat_min, lon_min, "south-west")
+        validation.lat_lon(lat_max, lon_max, "north-east")
+        if lat_min >= lat_max or lon_min >= lon_max:
+            raise InputError("Bounding box must have lat_min < lat_max and lon_min < lon_max.")
+        validation.kinds(kinds)
+        validation.rate(rate)
+        validation.limit(limit)
+        validation.lang(lang)
         places = await client.bbox(
             lon_min=lon_min,
             lat_min=lat_min,
@@ -245,8 +337,10 @@ async def search_places_in_area(
         )
     except OpenTripMapError as e:
         return _error_response(f"Bounding box search failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 4: Autosuggest Places ─────────────────────────────────────
@@ -261,7 +355,7 @@ async def autosuggest_places(
     kinds: str | None = None,
     rate: str | None = None,
     limit: int = 10,
-    lang: str = "en",
+    lang: Lang = "en",
 ) -> str:
     """
     Provide auto-complete suggestions for places based on a partial or fuzzy name search.
@@ -274,14 +368,24 @@ async def autosuggest_places(
         lon: Optional longitude to prioritize results near this coordinate.
         radius: Optional radius in meters to limit the search area around the coordinates.
         kinds: Comma-separated list of category filters.
-        rate: Minimum popularity rating filter. Valid values are "1", "2", "3".
+        rate: Minimum popularity filter. "1", "2" or "3" (3 is most popular); add "h" ("1h", "2h", "3h") to return only cultural-heritage places.
         limit: Maximum number of suggestions to return (default: 10).
-        lang: 2-letter language code for results (default: "en").
+        lang: Result language, "en" or "ru" (the only languages OpenTripMap supports; default "en").
 
     Returns:
         JSON array of matching places with names, coordinates, and categories.
     """
     try:
+        name = validation.text(name, "name")
+        if (lat is None) != (lon is None):
+            raise InputError("Provide both lat and lon, or neither.")
+        if lat is not None and lon is not None:
+            validation.lat_lon(lat, lon)
+        validation.radius(radius)
+        validation.kinds(kinds)
+        validation.rate(rate)
+        validation.limit(limit)
+        validation.lang(lang)
         places = await client.autosuggest(
             name=name,
             lat=lat,
@@ -303,8 +407,10 @@ async def autosuggest_places(
         )
     except OpenTripMapError as e:
         return _error_response(f"Autosuggest failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 5: Get Place Details ──────────────────────────────────────
@@ -313,7 +419,7 @@ async def autosuggest_places(
 @mcp.tool()
 async def get_place_details(
     xid: str,
-    lang: str = "en",
+    lang: Lang = "en",
 ) -> str:
     """
     Fetch comprehensive metadata for a specific point of interest using its OpenTripMap identifier (`xid`).
@@ -322,21 +428,25 @@ async def get_place_details(
 
     Args:
         xid: The unique OpenTripMap place identifier (e.g., "R123456").
-        lang: 2-letter language code for textual descriptions (default: "en").
+        lang: Result language, "en" or "ru" (the only languages OpenTripMap supports; default "en").
 
     Returns:
         JSON with full place details: name, address, description, images, Wikipedia extract, rating, coordinates, and categories.
     """
     try:
+        validation.xid(xid)
+        validation.lang(lang)
         detail = await client.xid(xid=xid, lang=lang)
         result = detail.model_dump(exclude_none=True)
         # Add the formatted summary for easy LLM consumption
         result["formatted_summary"] = detail.summary
         return json.dumps(result, indent=2)
     except OpenTripMapError as e:
-        return _error_response(f"Failed to get details for '{xid}': {e}")
+        return _error_response(f"Failed to get details for '{xid[:64]}': {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 6: Get Multiple Place Details ─────────────────────────────
@@ -345,7 +455,7 @@ async def get_place_details(
 @mcp.tool()
 async def get_multiple_place_details(
     xids: list[str],
-    lang: str = "en",
+    lang: Lang = "en",
 ) -> str:
     """
     Batch fetch comprehensive metadata for multiple points of interest using a list of OpenTripMap identifiers (`xids`).
@@ -354,33 +464,40 @@ async def get_multiple_place_details(
 
     Args:
         xids: List of unique OpenTripMap place identifiers (strings). Maximum recommended is 10 for performance, hard limit is 20.
-        lang: 2-letter language code for descriptions (default: "en").
+        lang: Result language, "en" or "ru" (the only languages OpenTripMap supports; default "en").
 
     Returns:
         JSON array of full place details for each successfully fetched place.
     """
-    if len(xids) > 20:
-        return _error_response("Too many IDs. Please limit to 20 or fewer.")
+    if len(xids) > validation.MAX_DETAIL_FETCH:
+        return _error_response(f"Too many IDs. Please limit to {validation.MAX_DETAIL_FETCH} or fewer.")
 
     try:
+        for x in xids:
+            validation.xid(x)
+        validation.lang(lang)
         details = await client.get_multiple_details(xids=xids, lang=lang)
         results = []
         for detail in details:
             d = detail.model_dump(exclude_none=True)
             d["formatted_summary"] = detail.summary
             results.append(d)
-        return json.dumps(
-            {
-                "requested": len(xids),
-                "fetched": len(results),
-                "places": results,
-            },
-            indent=2,
-        )
+        fetched_ids = {d.xid for d in details}
+        response: dict = {
+            "requested": len(xids),
+            "fetched": len(results),
+            "places": results,
+        }
+        failed = [x for x in xids if x not in fetched_ids]
+        if failed:
+            response["not_found"] = failed
+        return json.dumps(response, indent=2)
     except OpenTripMapError as e:
         return _error_response(f"Batch detail fetch failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 7: Discover Destination (Composite) ──────────────────────
@@ -393,7 +510,7 @@ async def discover_destination(
     categories: str = "interesting_places,cultural,historic,natural,architecture,foods",
     min_rating: str = "2",
     limit_per_category: int = 5,
-    lang: str = "en",
+    lang: Lang = "en",
 ) -> str:
     """
     Perform a high-level composite search that automatically geocodes a destination name and returns top-rated attractions grouped by category.
@@ -404,14 +521,29 @@ async def discover_destination(
         destination: Name of the city or destination (e.g., "Barcelona", "Kyoto").
         radius: Search radius in meters from the city center (default: 10000).
         categories: Comma-separated string of categories to search. Use thematic presets like "sightseeing", "nature", "culture", "food_and_drink", "adventure", "family_friendly", or specific kinds like "museums,churches".
-        min_rating: Minimum popularity rating filter. Valid values are "1", "2", or "3". Default "2" filters to moderately popular places.
+        min_rating: Minimum popularity filter: "1", "2" or "3", or "1h"/"2h"/"3h" for cultural-heritage places only. Default "2" filters to moderately popular places.
         limit_per_category: Maximum number of places to return per category (default: 5). Keep low to avoid token limit issues.
-        lang: 2-letter language code (default: "en").
+        lang: Result language, "en" or "ru" (the only languages OpenTripMap supports; default "en").
 
     Returns:
         JSON with destination coordinates plus categorized lists of top attractions.
     """
     try:
+        destination = validation.text(destination, "destination")
+        validation.radius(radius)
+        validation.rate(min_rating)
+        validation.limit(limit_per_category, validation.MAX_LIMIT_PER_CATEGORY, "limit_per_category")
+        validation.lang(lang)
+        resolved_list = resolve_kinds(categories)
+        if not resolved_list:
+            raise InputError("categories must not be empty.")
+        validation.kinds(",".join(resolved_list))
+        if len(resolved_list) > validation.MAX_KINDS_PER_DISCOVERY:
+            raise InputError(
+                f"Too many categories ({len(resolved_list)} after expanding presets); "
+                f"the maximum is {validation.MAX_KINDS_PER_DISCOVERY}."
+            )
+
         # Step 1: Geocode
         geo = await client.geoname(name=destination, lang=lang)
         if not geo.lat or not geo.lon:
@@ -419,31 +551,37 @@ async def discover_destination(
                 f"Could not find coordinates for '{destination}'"
             )
 
-        # Step 2: Resolve preset names → valid API kinds
-        resolved_list = resolve_kinds(categories)
-
         # Step 3: Search each resolved kind
         categorized_results: dict[str, list[dict]] = {}
         total = 0
 
-        for kind in resolved_list:
-            try:
-                places = await client.radius(
-                    lat=geo.lat,
-                    lon=geo.lon,
-                    radius=radius,
-                    kinds=kind,
-                    rate=min_rating,
-                    limit=limit_per_category,
-                    lang=lang,
-                )
-                named = [p for p in places if p.name]
-                if named:
-                    categorized_results[kind] = _serialize_places(named)
-                    total += len(named)
-            except Exception as e:
-                logger.warning(f"Failed to search kind '{kind}': {e}")
-                continue
+        # Categories are independent, so search them concurrently (bounded,
+        # to stay polite to the API). Each search fetches a wider pool and
+        # keeps the best-ranked places, because OpenTripMap returns the
+        # nearest matches rather than the most popular ones.
+        semaphore = asyncio.Semaphore(DISCOVERY_CONCURRENCY)
+
+        async def search_kind(kind: str) -> tuple[str, list[PlaceListItem]]:
+            async with semaphore:
+                try:
+                    places = await client.radius(
+                        lat=geo.lat,
+                        lon=geo.lon,
+                        radius=radius,
+                        kinds=kind,
+                        rate=min_rating,
+                        limit=validation.MAX_LIMIT,
+                        lang=lang,
+                    )
+                    return kind, _top_places(places, limit_per_category)
+                except Exception as e:
+                    logger.warning("Failed to search kind %r: %s", kind, e)
+                    return kind, []
+
+        for kind, top in await asyncio.gather(*(search_kind(k) for k in resolved_list)):
+            if top:
+                categorized_results[kind] = _serialize_places(top)
+                total += len(top)
 
         overview = DestinationOverview(
             destination_name=geo.name,
@@ -464,8 +602,10 @@ async def discover_destination(
 
     except OpenTripMapError as e:
         return _error_response(f"Destination discovery failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 8: Get Places by Category ─────────────────────────────────
@@ -479,7 +619,7 @@ async def get_places_by_category(
     radius: int = 5000,
     min_rating: str | None = None,
     limit: int = 15,
-    lang: str = "en",
+    lang: Lang = "en",
     include_details: bool = False,
 ) -> str:
     """
@@ -492,34 +632,40 @@ async def get_places_by_category(
         lon: Longitude of the search center (float).
         category: A specific OpenTripMap kind (e.g., "museums", "restaurants") or a preset theme name (e.g., "sightseeing", "nightlife").
         radius: Search radius in meters (default: 5000).
-        min_rating: Minimum popularity rating filter ("1", "2", "3").
+        min_rating: Minimum popularity filter: "1", "2" or "3", or "1h"/"2h"/"3h" for cultural-heritage places only.
         limit: Maximum number of results to return (default: 15).
-        lang: 2-letter language code (default: "en").
+        lang: Result language, "en" or "ru" (the only languages OpenTripMap supports; default "en").
         include_details: Boolean. If true, fetches full descriptions and images for each place (slower, consumes more tokens, but provides richer context).
 
     Returns:
-        JSON with a sorted list of places matching the category (highest rated and closest first).
+        JSON with places matching the category, most popular first (cultural heritage breaks ties, then distance). Each place has popularity (0-3) and cultural_heritage.
     """
     try:
+        validation.lat_lon(lat, lon)
+        validation.radius(radius)
+        validation.rate(min_rating)
+        validation.limit(limit)
+        validation.lang(lang)
         # Resolve preset names → valid API kinds
         resolved_kinds = ",".join(resolve_kinds(category))
+        if not resolved_kinds:
+            raise InputError("category must not be empty.")
+        validation.kinds(resolved_kinds)
 
+        # OpenTripMap returns the *nearest* matches, so asking for `limit`
+        # results would rank only the closest few. Fetch a wider pool, rank
+        # it, then trim to `limit`.
         places = await client.radius(
             lat=lat,
             lon=lon,
             radius=radius,
             kinds=resolved_kinds,
             rate=min_rating,
-            limit=limit,
+            limit=validation.MAX_LIMIT,
             lang=lang,
         )
 
-        named_places = [p for p in places if p.name]
-
-        # Sort by rate (descending) then distance (ascending)
-        named_places.sort(
-            key=lambda p: (-(p.rate or 0), p.dist or float("inf"))
-        )
+        named_places = _top_places(places, limit)
 
         result_data: dict = {
             "category": category,
@@ -531,7 +677,8 @@ async def get_places_by_category(
 
         if include_details and named_places:
             # Fetch full details for the results
-            xids = [p.xid for p in named_places]
+            # Cap detail fetches the same way get_multiple_place_details does.
+            xids = [p.xid for p in named_places[: validation.MAX_DETAIL_FETCH]]
             details = await client.get_multiple_details(xids=xids, lang=lang)
             result_data["places"] = [
                 {
@@ -547,8 +694,10 @@ async def get_places_by_category(
 
     except OpenTripMapError as e:
         return _error_response(f"Category search failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 9: List Available Categories ──────────────────────────────
@@ -627,6 +776,8 @@ async def calculate_travel_time(
         )
 
     try:
+        validation.lat_lon(start_lat, start_lon, "start")
+        validation.lat_lon(end_lat, end_lon, "end")
         if profile in OSRM_PROFILES:
             # Use real road-network routing via OSRM
             result = await osrm_client.get_route(
@@ -650,10 +801,10 @@ async def calculate_travel_time(
 
     except OSRMError as e:
         return _error_response(f"Travel time calculation failed: {e}")
-    except ValueError as e:
+    except InputError as e:
         return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 11: Weather Forecast ──────────────────────────────────────
@@ -688,8 +839,10 @@ async def get_weather_forecast(
         return json.dumps(forecast.model_dump(), indent=2)
     except WeatherError as e:
         return _error_response(f"Weather forecast failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 12: Currency Conversion ───────────────────────────────────
@@ -727,8 +880,10 @@ async def convert_currency(
         return json.dumps(result.model_dump(), indent=2)
     except CurrencyError as e:
         return _error_response(f"Currency conversion failed: {e}")
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Unexpected error: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 13: Timezone Info ─────────────────────────────────────────
@@ -756,10 +911,13 @@ async def get_timezone_info(
         JSON with timezone ID, UTC offset, and current local time.
     """
     try:
-        info = get_timezone_for_coordinates(lat=lat, lon=lon)
+        validation.lat_lon(lat, lon)
+        info = await asyncio.to_thread(get_timezone_for_coordinates, lat=lat, lon=lon)
         return json.dumps(info.model_dump(), indent=2)
+    except InputError as e:
+        return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Timezone lookup failed: {e}")
+        return _unexpected(e)
 
 
 # ── Tool 14: Country Info ──────────────────────────────────────────
@@ -772,7 +930,7 @@ async def get_country_info(
     """
     Get travel-essential information about a country.
 
-    Uses the REST Countries API (free, no key). Returns the country's
+    Uses bundled offline data (no API call, no key). Returns the country's
     capital, official languages, currencies, timezones, population,
     and geographic region.
 
@@ -786,12 +944,12 @@ async def get_country_info(
         JSON with country details: capital, currencies, languages, timezones, population.
     """
     try:
-        info = await fetch_country_info(country_name=country_name)
+        info = fetch_country_info(country_name=country_name)
         return json.dumps(info.model_dump(), indent=2)
     except ValueError as e:
         return _error_response(str(e))
     except Exception as e:
-        return _error_response(f"Country info lookup failed: {e}")
+        return _unexpected(e)
 
 
 # ── Resource: Category Taxonomy ─────────────────────────────────────

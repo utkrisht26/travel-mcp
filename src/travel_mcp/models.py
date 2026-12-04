@@ -6,7 +6,47 @@ returned by the OpenTripMap API endpoints. They ensure type safety and
 provide clean serialization for MCP tool responses.
 """
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
+
+
+# OpenTripMap encodes popularity and cultural-heritage status in one "rate"
+# value. List endpoints return an int: 0 = unrated, 1-3 = popularity, and
+# +4 when the place is cultural heritage (5/6/7 = "1h"/"2h"/"3h"). The xid
+# details endpoint returns the same thing as a string: "0".."3", "1h".."3h".
+# Verified against the live API; the published spec does not document it.
+def decode_rate(raw: int | str | None) -> tuple[int, bool] | None:
+    """Split an OpenTripMap rate into (popularity 0-3, is_cultural_heritage)."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        heritage = raw.endswith("h")
+        digits = raw[:-1] if heritage else raw
+        if not digits.isdigit():
+            return None
+        return int(digits) & 3, heritage
+    return raw & 3, raw >= 4
+
+
+class _RatedPlace(BaseModel):
+    """Adds decoded popularity / heritage fields; the raw code is not serialized."""
+
+    rate: int | str | None = Field(
+        default=None,
+        exclude=True,
+        description="Raw OpenTripMap rate code; use popularity and cultural_heritage instead",
+    )
+
+    @computed_field(description="Popularity 1-3 (3 = most popular), 0 = unrated")
+    @property
+    def popularity(self) -> int | None:
+        decoded = decode_rate(self.rate)
+        return decoded[0] if decoded else None
+
+    @computed_field(description="Whether the place is listed as cultural heritage")
+    @property
+    def cultural_heritage(self) -> bool | None:
+        decoded = decode_rate(self.rate)
+        return decoded[1] if decoded else None
 
 
 # ── Shared / Nested Models ──────────────────────────────────────────
@@ -73,26 +113,24 @@ class GeonameResult(BaseModel):
     status: str | None = Field(default=None, description="Response status")
 
 
-class PlaceListItem(BaseModel):
+class PlaceListItem(_RatedPlace):
     """Single place in a list response (radius/bbox/autosuggest)."""
 
     xid: str = Field(description="Unique place identifier in OpenTripMap")
     name: str = Field(default="", description="Place name")
     kinds: str = Field(default="", description="Comma-separated list of place categories")
-    rate: int | None = Field(default=None, description="Popularity rating (1-3, higher is more popular)")
     dist: float | None = Field(default=None, description="Distance from search center in meters")
     point: GeoPoint | None = Field(default=None, description="Geographic coordinates")
     osm: str | None = Field(default=None, description="OpenStreetMap object ID")
     wikidata: str | None = Field(default=None, description="Wikidata entity ID")
 
 
-class PlaceDetail(BaseModel):
+class PlaceDetail(_RatedPlace):
     """Full details for a single place from the xid endpoint."""
 
     xid: str = Field(description="Unique place identifier in OpenTripMap")
     name: str = Field(default="", description="Place name")
     kinds: str = Field(default="", description="Comma-separated list of place categories")
-    rate: str | None = Field(default=None, description="Popularity rating")
     osm: str | None = Field(default=None, description="OpenStreetMap object ID")
     wikidata: str | None = Field(default=None, description="Wikidata entity ID")
     point: GeoPoint | None = Field(default=None, description="Geographic coordinates")
@@ -131,8 +169,11 @@ class PlaceDetail(BaseModel):
                 addr_parts.append(self.address.country)
             if addr_parts:
                 parts.append(f"📍 {', '.join(addr_parts)}")
-        if self.rate:
-            parts.append(f"⭐ Rating: {self.rate}")
+        if self.popularity:
+            heritage = " · cultural heritage" if self.cultural_heritage else ""
+            parts.append(f"⭐ Popularity: {self.popularity}/3{heritage}")
+        elif self.cultural_heritage:
+            parts.append("🏛️ Cultural heritage")
         if self.kinds:
             parts.append(f"🏷️ Categories: {self.kinds}")
         if self.wikipedia_extracts and self.wikipedia_extracts.text:

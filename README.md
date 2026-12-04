@@ -32,7 +32,7 @@ Combines **POI discovery** (10M+ places), **multi-modal travel routing**, **weat
 | `get_weather_forecast` | Current conditions + multi-day forecast | Open-Meteo (free, no key) |
 | `convert_currency` | Currency conversion with live rates | Frankfurter / ECB (free, no key) |
 | `get_timezone_info` | Timezone + current local time for coordinates | Offline `timezonefinder` (no API) |
-| `get_country_info` | Capital, languages, currencies, population | REST Countries (free, no key) |
+| `get_country_info` | Capital, languages, currencies, population | Bundled REST Countries data (offline, no key) |
 
 ### 🚗 Transport Profiles
 
@@ -153,13 +153,28 @@ Add to your `claude_desktop_config.json`:
 | Source | What It Provides | API Key? |
 |--------|-----------------|----------|
 | [OpenTripMap](https://opentripmap.io/) | 10M+ POIs worldwide | ✅ Free key required |
-| [OSRM](https://project-osrm.org/) | Road routing (drive/walk/cycle) | ❌ No key |
+| [OSRM](https://project-osrm.org/) via [FOSSGIS](https://routing.openstreetmap.de/about.html) | Routing (drive/walk/cycle), max 1 req/s | ❌ No key |
 | [Open-Meteo](https://open-meteo.com/) | Weather forecasts | ❌ No key |
 | [Frankfurter](https://frankfurter.dev/) | Currency exchange (ECB rates) | ❌ No key |
-| [REST Countries](https://restcountries.com/) | Country information | ❌ No key |
-| [timezonefinder](https://github.com/jannikmi/timezonefinder) | Timezone lookup | ❌ Offline |
+| [REST Countries](https://gitlab.com/restcountries/restcountries) data | Country information (bundled snapshot) | ❌ Offline |
+| [timezonefinder](https://github.com/jannikmi/timezonefinder) + [tzdata](https://pypi.org/project/tzdata/) | Timezone lookup | ❌ Offline |
 | Haversine math | Flight/train/bus estimates | ❌ None |
+
+## Updating the country data
+
+`get_country_info` reads `src/travel_mcp/data/countries.json`, a trimmed copy of the
+REST Countries dataset (the public v3.1 API has been retired). To refresh it:
+
+```bash
+curl -sSL -o countriesV3.1.json   https://gitlab.com/restcountries/restcountries/-/raw/master/src/main/resources/countriesV3.1.json
+python scripts/update_country_data.py countriesV3.1.json
+```
 
 ## License
 
 MIT
+
+Bundled country data comes from [REST Countries](https://gitlab.com/restcountries/restcountries),
+based on [mledoze/countries](https://github.com/mledoze/countries), and is licensed under the
+[Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
+See `src/travel_mcp/data/NOTICE.md`.
